@@ -41,6 +41,8 @@ class ExcelReader:
         elif extension in ['xlsx', 'xls']:
             if self._uses_grouped_treatment(uf):
                 return self._process_grouped(file_path, uf)
+            if extension == 'xls':
+                return self._read_xls(file_path)
             return self._read_excel(file_path, extension)
         else:
             raise Exception(f"Formato de arquivo não suportado: {extension}")
@@ -290,6 +292,31 @@ class ExcelReader:
 
         except Exception as e:
             raise Exception(f"Erro ao processar Excel: {str(e)}")
+
+    def _read_xls(self, file_path):
+        """Lê o formato binário legado do Excel usando o engine xlrd."""
+        try:
+            path = Path(file_path)
+            df = pd.read_excel(path, sheet_name=0, engine="xlrd")
+
+            self.headers = ["" if value is None else value for value in df.columns.tolist()]
+            self.data = df.where(pd.notna(df), "").values.tolist()
+            self.file_info = {
+                'name': path.name,
+                'size': os.path.getsize(path),
+                'extension': 'xls',
+                'rows': len(self.data),
+                'columns': len(self.headers),
+                'full_path': str(path),
+            }
+
+            return {
+                'headers': self.headers,
+                'data': self.data,
+                'file_info': self.file_info,
+            }
+        except Exception as e:
+            raise Exception(f"Erro ao processar Excel legado (.xls): {str(e)}")
 
     def _read_csv(self, file_path):
         """
