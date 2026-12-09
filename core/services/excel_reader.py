@@ -164,6 +164,9 @@ class ExcelReader:
         Returns:
             Lista de dicionários com informações dos blocos pendentes
         """
+        if Path(file_path).suffix.lower() == ".xls":
+            return []
+
         try:
             from openpyxl import load_workbook
             

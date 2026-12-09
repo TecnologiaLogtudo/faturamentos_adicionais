@@ -103,6 +103,83 @@ class ExcelReaderGroupedTreatmentTest(unittest.TestCase):
         self.assertEqual(payload["data"][0][2], "NF001")
         self.assertEqual(payload["file_info"]["extension"], "xlsx")
 
+    def test_bahia_finds_page_1_header_below_first_ten_rows(self):
+        introductory_rows = [
+            [f"Linha de apresentação {number}", None, None, None, None]
+            for number in range(14)
+        ]
+        raw_sheet = pd.DataFrame(
+            introductory_rows
+            + [
+                ["Senha\nRavex", "Tipo de  custo", "Nota fiscal", "Transporte ADC", "Valor aprovado"],
+                ["123", "Descarga", "NF001", "9001", 10.5],
+            ]
+        )
+        parsed_sheet = pd.DataFrame(
+            [["123", "Descarga", "NF001", "9001", 10.5]],
+            columns=["Senha\nRavex", "Tipo de  custo", "Nota fiscal", "Transporte ADC", "Valor aprovado"],
+        )
+
+        def fake_read_excel(_path, sheet_name=None, header=0, **_kwargs):
+            if sheet_name is None and header is None:
+                return {"Page 1": raw_sheet}
+            if sheet_name == "Page 1" and header == 14:
+                return parsed_sheet
+            raise AssertionError(f"Leitura inesperada: sheet_name={sheet_name!r}, header={header!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "relatorio (58).xls"
+            input_path.write_bytes(b"arquivo xls legado")
+
+            with patch("pandas.read_excel", side_effect=fake_read_excel):
+                payload = ExcelReader().read(input_path, uf="Bahia")
+
+        self.assertEqual(payload["headers"][0:5], [
+            "Senha Ravex",
+            "Tipo de custo",
+            "Nota fiscal",
+            "Nº Transporte",
+            "Valor Frete",
+        ])
+        self.assertEqual(payload["data"][0][0], "123")
+
+    def test_pending_blocks_does_not_open_legacy_xls_with_openpyxl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "entrada.xls"
+            input_path.write_bytes(b"arquivo xls legado")
+
+            with patch("openpyxl.load_workbook") as load_workbook:
+                pending = ExcelReader().get_pending_blocks(input_path)
+
+        self.assertEqual(pending, [])
+        load_workbook.assert_not_called()
+
+    def test_sheet_content_wins_over_a_misleading_base_sheet_name(self):
+        wrong_base = pd.DataFrame([["capa", "sem dados"]])
+        page_1 = pd.DataFrame([
+            ["Senha Ravex", "Tipo de custo", "Nota fiscal", "Transporte", "Valor aprovado"],
+            ["123", "Descarga", "NF001", "9001", 10.5],
+        ])
+        parsed_page_1 = pd.DataFrame(
+            [["123", "Descarga", "NF001", "9001", 10.5]],
+            columns=["Senha Ravex", "Tipo de custo", "Nota fiscal", "Transporte", "Valor aprovado"],
+        )
+
+        def fake_read_excel(_path, sheet_name=None, header=0, **_kwargs):
+            if sheet_name is None and header is None:
+                return {"Base - capa": wrong_base, "Page 1": page_1}
+            if sheet_name == "Page 1" and header == 0:
+                return parsed_page_1
+            raise AssertionError(f"Leitura inesperada: sheet_name={sheet_name!r}, header={header!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "entrada.xls"
+            input_path.write_bytes(b"arquivo xls legado")
+            with patch("pandas.read_excel", side_effect=fake_read_excel):
+                payload = ExcelReader().read(input_path, uf="Bahia")
+
+        self.assertEqual(payload["data"][0][0], "123")
+
     def test_grouped_error_preserves_the_reason_and_sheet_names(self):
         unknown_sheet = pd.DataFrame([["campo desconhecido", "outro campo"]])
 

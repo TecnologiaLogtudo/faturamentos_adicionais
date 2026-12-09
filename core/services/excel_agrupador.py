@@ -2,6 +2,7 @@ import pandas as pd
 import warnings
 import os
 import re
+import unicodedata
 from core.utils.logger import Logger
 
 # Ignorar avisos do openpyxl sobre estilos padrão do Excel
@@ -11,10 +12,13 @@ warnings.filterwarnings('ignore', category=UserWarning, module='openpyxl')
 logger = Logger()
 
 def limpar_texto(texto):
-    """Limpa o texto para facilitar a comparação (minúsculas, sem espaços extras)."""
+    """Normaliza cabeçalhos vindos de exportadores de relatório."""
     if pd.isna(texto):
         return ""
-    return str(texto).strip().lower()
+    texto = unicodedata.normalize("NFKD", str(texto))
+    texto = "".join(char for char in texto if not unicodedata.combining(char))
+    texto = re.sub(r"\s+", " ", texto).strip().lower()
+    return texto
 
 def limpar_chave(valor):
     """Garante que números de transporte como 12345.0 virem '12345' para não errar o cruzamento."""
@@ -26,8 +30,8 @@ def limpar_chave(valor):
     return txt
 
 def _localizar_cabecalho(df, mapa_colunas):
-    """Retorna a linha do cabeçalho e os índices reconhecidos nas 10 primeiras linhas."""
-    for i in range(min(10, len(df))):
+    """Retorna a linha do cabeçalho e os índices reconhecidos em toda a aba."""
+    for i in range(len(df)):
         indices = {chave: -1 for chave in mapa_colunas}
         matches = 0
         for col_idx, valor_celula in enumerate(df.iloc[i].tolist()):
@@ -64,29 +68,25 @@ def processar_planilha_logtudo_agrupada(caminho_arquivo_entrada, caminho_arquivo
     try:
         todas_as_abas = pd.read_excel(caminho_arquivo_entrada, sheet_name=None, header=None)
         
-        # 1. Identificar a aba alvo ("Logtudo" ou "Base")
+        # 1. Identificar a aba alvo pelo conteúdo. O nome da aba não é
+        # confiável em exportações de ERP/Crystal Reports (ex.: "Page 1").
         nome_aba_base = None
         nome_aba_zle = None
         
         for nome_aba in todas_as_abas.keys():
             nome_limpo = str(nome_aba).lower()
-            if 'logtudo' in nome_limpo or 'base' in nome_limpo:
-                nome_aba_base = nome_aba
-            elif 'zle' in nome_limpo:
+            if 'zle' in nome_limpo:
                 nome_aba_zle = nome_aba
 
-        # Alguns relatórios legados chegam com nomes genéricos, como
-        # "relatorio (58)". Nesse caso, identifica a base pelos cabeçalhos.
-        if not nome_aba_base:
-            for nome_aba, df_aba in todas_as_abas.items():
-                indice, _ = _localizar_cabecalho(df_aba, mapa_colunas)
-                if indice != -1:
-                    nome_aba_base = nome_aba
-                    logger.info(
-                        f"Aba Base identificada pelos cabeçalhos: '{nome_aba_base}' "
-                        f"(linha {indice + 1})."
-                    )
-                    break
+        for nome_aba, df_aba in todas_as_abas.items():
+            indice, _ = _localizar_cabecalho(df_aba, mapa_colunas)
+            if indice != -1:
+                nome_aba_base = nome_aba
+                logger.info(
+                    f"Aba Base identificada pelos cabeçalhos: '{nome_aba_base}' "
+                    f"(linha {indice + 1})."
+                )
+                break
 
         if not nome_aba_base:
             abas = ", ".join(str(nome) for nome in todas_as_abas.keys()) or "nenhuma"
