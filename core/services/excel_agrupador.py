@@ -25,6 +25,22 @@ def limpar_chave(valor):
         txt = txt[:-2]
     return txt
 
+def _localizar_cabecalho(df, mapa_colunas):
+    """Retorna a linha do cabeçalho e os índices reconhecidos nas 10 primeiras linhas."""
+    for i in range(min(10, len(df))):
+        indices = {chave: -1 for chave in mapa_colunas}
+        matches = 0
+        for col_idx, valor_celula in enumerate(df.iloc[i].tolist()):
+            valor_limpo = limpar_texto(valor_celula)
+            for chave_padrao, variacoes in mapa_colunas.items():
+                if valor_limpo in variacoes:
+                    indices[chave_padrao] = col_idx
+                    matches += 1
+                    break
+        if matches >= 2:
+            return i, indices
+    return -1, {chave: -1 for chave in mapa_colunas}
+
 def processar_planilha_logtudo_agrupada(caminho_arquivo_entrada, caminho_arquivo_saida=None, uf=None):
     if not caminho_arquivo_entrada:
         logger.error("Nenhum arquivo de entrada fornecido. Processo cancelado.")
@@ -58,40 +74,37 @@ def processar_planilha_logtudo_agrupada(caminho_arquivo_entrada, caminho_arquivo
                 nome_aba_base = nome_aba
             elif 'zle' in nome_limpo:
                 nome_aba_zle = nome_aba
-                
+
+        # Alguns relatórios legados chegam com nomes genéricos, como
+        # "relatorio (58)". Nesse caso, identifica a base pelos cabeçalhos.
         if not nome_aba_base:
-            logger.error("Nenhuma aba contendo 'Logtudo' ou 'Base' foi encontrada.")
-            return None
+            for nome_aba, df_aba in todas_as_abas.items():
+                indice, _ = _localizar_cabecalho(df_aba, mapa_colunas)
+                if indice != -1:
+                    nome_aba_base = nome_aba
+                    logger.info(
+                        f"Aba Base identificada pelos cabeçalhos: '{nome_aba_base}' "
+                        f"(linha {indice + 1})."
+                    )
+                    break
+
+        if not nome_aba_base:
+            abas = ", ".join(str(nome) for nome in todas_as_abas.keys()) or "nenhuma"
+            raise ValueError(
+                "Não foi possível identificar a aba base por nome ou cabeçalhos. "
+                f"Abas encontradas: {abas}"
+            )
 
         logger.success(f"Aba Base identificada: '{nome_aba_base}'")
         df_bruto = todas_as_abas[nome_aba_base]
 
         # 2. Localizar cabeçalho da Base
-        indice_cabecalho = -1
-        mapeamento_indices = {'ID': -1, 'Tipo de custo': -1, 'Nota fiscal': -1, 'Transporte': -1, 'Valor aprovado': -1}
-        
-        for i in range(min(10, len(df_bruto))):
-            linha = df_bruto.iloc[i].tolist()
-            matches = 0
-            indices_temporarios = {'ID': -1, 'Tipo de custo': -1, 'Nota fiscal': -1, 'Transporte': -1, 'Valor aprovado': -1}
-            
-            for col_idx, valor_celula in enumerate(linha):
-                valor_limpo = limpar_texto(valor_celula)
-                for chave_padrao, variacoes in mapa_colunas.items():
-                    if valor_limpo in variacoes:
-                        indices_temporarios[chave_padrao] = col_idx
-                        matches += 1
-                        break
-            
-            if matches >= 2:
-                indice_cabecalho = i
-                mapeamento_indices = indices_temporarios
-                logger.success(f"Cabeçalho encontrado na linha {i + 1} do Excel.")
-                break
+        indice_cabecalho, mapeamento_indices = _localizar_cabecalho(df_bruto, mapa_colunas)
+        if indice_cabecalho != -1:
+            logger.success(f"Cabeçalho encontrado na linha {indice_cabecalho + 1} do Excel.")
                 
         if indice_cabecalho == -1:
-            logger.error("Não foi possível identificar o cabeçalho na aba Base.")
-            return None
+            raise ValueError(f"Não foi possível identificar o cabeçalho na aba '{nome_aba_base}'.")
 
         # 3. Extrair os dados da Base
         logger.info("Extraindo dados da Base...")
@@ -293,4 +306,4 @@ def processar_planilha_logtudo_agrupada(caminho_arquivo_entrada, caminho_arquivo
 
     except Exception as e:
         logger.error(f"Ocorreu um erro durante a execução: {e}")
-        return None
+        raise RuntimeError(f"Falha ao agrupar a planilha: {e}") from e

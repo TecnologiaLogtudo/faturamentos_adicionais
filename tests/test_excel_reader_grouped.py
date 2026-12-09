@@ -2,6 +2,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -63,6 +64,58 @@ class ExcelReaderGroupedTreatmentTest(unittest.TestCase):
                 self.assertEqual(mapping["senha_ravex"], 0)
                 self.assertEqual(mapping["transporte"], 3)
                 self.assertEqual(mapping["cte_output"], 7)
+
+    def test_bahia_xls_finds_base_sheet_by_headers_when_name_is_not_standard(self):
+        raw_sheet = pd.DataFrame(
+            [
+                ["Relatório de faturamentos adicionais", None, None, None, None],
+                ["Senha Ravex", "Tipo de custo", "Nota fiscal", "Transporte", "Valor aprovado"],
+                ["123", "Descarga", "NF001", "9001", 10.5],
+            ]
+        )
+        parsed_sheet = pd.DataFrame(
+            [["123", "Descarga", "NF001", "9001", 10.5]],
+            columns=["Senha Ravex", "Tipo de custo", "Nota fiscal", "Transporte", "Valor aprovado"],
+        )
+
+        def fake_read_excel(_path, sheet_name=None, header=0, **_kwargs):
+            if sheet_name is None and header is None:
+                return {"relatorio (58)": raw_sheet}
+            if sheet_name == "relatorio (58)" and header == 1:
+                return parsed_sheet
+            raise AssertionError(f"Leitura inesperada: sheet_name={sheet_name!r}, header={header!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "relatorio (58).xls"
+            input_path.write_bytes(b"arquivo xls legado")
+
+            with patch("pandas.read_excel", side_effect=fake_read_excel):
+                payload = ExcelReader().read(input_path, uf="Bahia")
+
+        self.assertEqual(payload["headers"][0:5], [
+            "Senha Ravex",
+            "Tipo de custo",
+            "Nota fiscal",
+            "Nº Transporte",
+            "Valor Frete",
+        ])
+        self.assertEqual(payload["data"][0][0], "123")
+        self.assertEqual(payload["data"][0][2], "NF001")
+        self.assertEqual(payload["file_info"]["extension"], "xlsx")
+
+    def test_grouped_error_preserves_the_reason_and_sheet_names(self):
+        unknown_sheet = pd.DataFrame([["campo desconhecido", "outro campo"]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "entrada.xls"
+            input_path.write_bytes(b"arquivo xls legado")
+
+            with patch("pandas.read_excel", return_value={"Planilha1": unknown_sheet}):
+                with self.assertRaisesRegex(
+                    Exception,
+                    "Não foi possível identificar a aba base.*Planilha1",
+                ):
+                    ExcelReader().read(input_path, uf="Bahia")
 
 
 if __name__ == "__main__":
