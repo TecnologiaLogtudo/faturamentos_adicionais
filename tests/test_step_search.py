@@ -94,12 +94,34 @@ def test_expand_filter_skips_select_when_already_todos():
 def test_expand_filter_uses_js_fallback_when_select_option_fails():
     wf = _make_workflow()
     page, _, periodo_field = _make_mock_page(periodo_value="30", select_raises=True)
-    page.evaluate.side_effect = [{"filterPresent": True, "inputVisible": True}, True]
+    page.evaluate.side_effect = [
+        {"filterPresent": True, "inputVisible": True},
+        {"filterPresent": True, "inputVisible": True},
+        True,
+    ]
 
     wf.expand_filter_and_search(page, "139618")
 
     periodo_field.select_option.assert_called_once_with(value="todos")
-    assert page.evaluate.call_count == 2
+    assert page.evaluate.call_count == 3
+
+
+def test_expand_filter_opens_collapsed_filter_even_when_input_visible():
+    wf = _make_workflow()
+    page, nf_locator, periodo_field = _make_mock_page(periodo_value="30")
+    page.evaluate.return_value = {
+        "filterPresent": True,
+        "filterClosed": True,
+        "inputVisible": True,
+        "loginVisible": False,
+    }
+    page.is_visible.return_value = True
+
+    wf.expand_filter_and_search(page, "140133")
+
+    page.click.assert_any_call('div.rg-busca-rapida i.fa-chevron-up', force=True)
+    nf_locator.fill.assert_any_call("140133")
+    periodo_field.select_option.assert_called_once_with(value="todos")
 
 
 def test_wait_for_results_raises_clear_error_when_no_records_found():

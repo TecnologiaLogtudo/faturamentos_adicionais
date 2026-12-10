@@ -20,6 +20,7 @@ class NotaFiscalStepSearchMixin:
                 );
                 return {
                     filterPresent: !!filter,
+                    filterClosed: !!(filter && filter.classList.contains('rg-busca-rapida-close')),
                     filterClass: filter ? filter.className : null,
                     inputPresent: !!input,
                     inputVisible: visible(input),
@@ -59,7 +60,18 @@ class NotaFiscalStepSearchMixin:
         return False
 
     def _wait_for_nf_input(self, page):
-        """Aguarda o campo e abre o filtro quando ele existe, mas está oculto."""
+        """Aguarda o campo e abre o filtro quando ele está recolhido ou oculto."""
+        state = self._search_page_state(page)
+        if state.get("loginVisible"):
+            raise Exception(
+                "Sessão expirada ou redirecionada para login antes da busca; "
+                f"estado={state}"
+            )
+
+        if state.get("filterClosed"):
+            self.gui.log("Filtro detectado como recolhido (.rg-busca-rapida-close). Expandindo...")
+            self._expand_search_filter(page)
+
         try:
             page.wait_for_selector(
                 self._NF_INPUT_SELECTOR,
@@ -252,7 +264,7 @@ class NotaFiscalStepSearchMixin:
                 self.delay.custom(self.interaction_delay)
                 if not self._set_tag("expand_filter.click_filter"):
                     return
-                filter_btn.click(force=True)
+                page.locator(filter_selector).click(timeout=5000)
                 self.gui.log("Botão Filtrar clicado")
         except:
             try:
