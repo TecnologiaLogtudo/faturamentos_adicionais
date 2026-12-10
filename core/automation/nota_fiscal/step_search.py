@@ -6,6 +6,103 @@ Etapa de busca da nota fiscal e extração inicial do CT-e.
 class NotaFiscalStepSearchMixin:
     """Métodos do workflow para NotaFiscalStepSearchMixin."""
 
+    _NF_INPUT_SELECTOR = 'input[name="busca_nDoc"]'
+
+    def _search_page_state(self, page):
+        """Coleta contexto seguro para diagnosticar falhas de renderização."""
+        try:
+            state = page.evaluate('''() => {
+                const filter = document.querySelector('div.rg-busca-rapida');
+                const input = document.querySelector('input[name="busca_nDoc"]');
+                const login = document.querySelector('input[name="usuario"]');
+                const visible = (element) => !!element && !!(
+                    element.offsetWidth || element.offsetHeight || element.getClientRects().length
+                );
+                return {
+                    filterPresent: !!filter,
+                    filterClass: filter ? filter.className : null,
+                    inputPresent: !!input,
+                    inputVisible: visible(input),
+                    loginVisible: visible(login),
+                };
+            }''')
+        except Exception as error:
+            state = {"diagnosticError": str(error)}
+        state["url"] = getattr(page, "url", "desconhecida")
+        return state
+
+    def _expand_search_filter(self, page):
+        """Tenta abrir o filtro sem clicar em ícones fora da área de busca."""
+        expand_selectors = [
+            'div.rg-busca-rapida i.fa-chevron-up',
+            'div.rg-busca-rapida i[class*="chevron"]',
+            'div.rg-busca-rapida .expand-btn',
+            'div.rg-busca-rapida [class*="expand"]',
+            'div.rg-busca-rapida',
+        ]
+
+        for selector in expand_selectors:
+            try:
+                if not page.is_visible(selector):
+                    continue
+                if not self._set_tag(f"expand_filter.open:{selector}"):
+                    return False
+                page.click(selector, force=True)
+                self.gui.log(f"Clicou para expandir usando: {selector}")
+                self.delay.custom(500)
+                return True
+            except Exception as error:
+                self.gui.log(
+                    f"Não foi possível expandir usando '{selector}': {error}",
+                    level="debug",
+                )
+        return False
+
+    def _wait_for_nf_input(self, page):
+        """Aguarda o campo e abre o filtro quando ele existe, mas está oculto."""
+        try:
+            page.wait_for_selector(
+                self._NF_INPUT_SELECTOR,
+                state='visible',
+                timeout=2000,
+            )
+            return page.locator(self._NF_INPUT_SELECTOR)
+        except Exception:
+            state = self._search_page_state(page)
+
+        if state.get("loginVisible"):
+            raise Exception(
+                "Sessão expirada ou redirecionada para login antes da busca; "
+                f"estado={state}"
+            )
+
+        # A visibilidade do campo é a fonte de verdade. A classe *-close varia
+        # entre versões do portal e não pode ser a única condição de expansão.
+        self.gui.log(
+            "Campo de Nota Fiscal ainda não está visível. Tentando abrir o filtro...",
+            level="warning",
+        )
+        self._expand_search_filter(page)
+
+        try:
+            page.wait_for_selector(
+                self._NF_INPUT_SELECTOR,
+                state='visible',
+                timeout=15000,
+            )
+            return page.locator(self._NF_INPUT_SELECTOR)
+        except Exception as error:
+            state = self._search_page_state(page)
+            raise Exception(
+                "Campo de busca da Nota Fiscal não ficou visível após aguardar e "
+                f"tentar expandir o filtro: url={state.get('url')}; "
+                f"filterPresent={state.get('filterPresent')}; "
+                f"filterClass={state.get('filterClass')!r}; "
+                f"inputPresent={state.get('inputPresent')}; "
+                f"inputVisible={state.get('inputVisible')}; "
+                f"loginVisible={state.get('loginVisible')}; erro={error}"
+            ) from error
+
     def expand_filter_and_search(self, page, nota_fiscal, should_expand=True):
         """Expande filtro e pesquisa nota fiscal"""
 
@@ -21,43 +118,12 @@ class NotaFiscalStepSearchMixin:
             return
         self.delay.custom(self.interaction_delay)
 
-        # Verificação precisa do estado do filtro baseada na classe CSS
-        # Se a div tiver a classe 'rg-busca-rapida-close', o filtro está fechado.
+        # A classe ajuda no diagnóstico, mas a visibilidade do campo é a fonte
+        # de verdade, pois o portal já apresentou o filtro fechado sem a classe.
         if not self._set_tag("expand_filter.check_state"):
             return
-        is_filter_closed = page.evaluate('''() => {
-            const filterDiv = document.querySelector('div.rg-busca-rapida');
-            if (filterDiv && filterDiv.classList.contains('rg-busca-rapida-close')) {
-                return true;
-            }
-            return false;
-        }''')
-
-        if is_filter_closed:
-            self.gui.log("Filtro detectado como FECHADO (classe .rg-busca-rapida-close). Expandindo...")
-            # Clicar no botão de expandir
-            expand_selectors = [
-                'i.fa-chevron-up',
-                'i[class*="chevron"]',
-                '.expand-btn',
-                '[class*="expand"]',
-                'div.rg-busca-rapida'  # Tenta clicar na própria div se os ícones falharem
-            ]
-
-            for selector in expand_selectors:
-                try:
-                    if page.is_visible(selector):
-                        if not self._set_tag(f"expand_filter.open:{selector}"):
-                            return
-                        page.click(selector, force=True)
-                        self.gui.log(f"Clicou para expandir usando: {selector}")
-                        # Pequena pausa para animação
-                        self.delay.custom(500)
-                        break
-                except:
-                    continue
-        else:
-            self.gui.log("Filtro detectado como ABERTO. Prosseguindo.")
+        initial_state = self._search_page_state(page)
+        self.gui.log(f"Estado inicial do filtro de busca: {initial_state}", level="debug")
 
         if not self._set_tag("expand_filter.delay_before_fill"):
             return
@@ -69,21 +135,20 @@ class NotaFiscalStepSearchMixin:
 
         # Preencher campo N.º Doc. Ref.
         self.gui.log(f"Preenchendo Nota Fiscal para pesquisa: {nf_search}")
-        
+
         try:
             if not self._set_tag("expand_filter.wait_nf_input"):
                 return
-            page.wait_for_selector('input[name="busca_nDoc"]', state='visible', timeout=5000)
-            locator = page.locator('input[name="busca_nDoc"]')
+            locator = self._wait_for_nf_input(page)
             locator.scroll_into_view_if_needed()
             self.delay.custom(self.interaction_delay)
-            
+
             # Limpar o campo primeiro
             if not self._set_tag("expand_filter.clear_nf"):
                 return
             locator.fill('')
             self.delay.custom(self.interaction_delay // 2)
-            
+
             # Preencher com a nova nota fiscal
             self.gui.log(f"Digitando valor da Nota Fiscal: {nf_search}...")
             if not self._set_tag("expand_filter.fill_nf"):
@@ -221,11 +286,11 @@ class NotaFiscalStepSearchMixin:
             result = page.evaluate('''() => {
                 const rows = Array.from(document.querySelectorAll('tbody tr'));
                 let targetRow = null;
-                
+
                 // Procurar linha de dados válida
                 for (const row of rows) {
                     if (row.classList.contains('cabec')) continue;
-                    
+
                     const noCell = row.querySelector('td[swni="no"]');
                     if (noCell) {
                         const text = noCell.textContent.trim();
@@ -236,29 +301,29 @@ class NotaFiscalStepSearchMixin:
                         }
                     }
                 }
-                
+
                 if (!targetRow) {
                     // Fallback para segunda linha se existir
                     if (rows.length > 1) targetRow = rows[1];
                     else if (rows.length === 1) targetRow = rows[0];
                     else return { error: "Nenhuma linha de dados válida encontrada" };
                 }
-                
+
                 const noCellElement = targetRow.querySelector('td[swni="no"]');
                 const cteNumber = noCellElement ? noCellElement.textContent.trim() : null;
-                
+
                 const checkboxElement = targetRow.querySelector('input[type="checkbox"][name="id"]');
                 const checkboxId = checkboxElement ? checkboxElement.value : null;
-                
+
                 const talaoElement = targetRow.querySelector('td[swni="talao"]');
                 const talaoValue = talaoElement ? talaoElement.textContent.trim() : null;
-                
+
                 const clienteElement = targetRow.querySelector('td[swni="cliente__nome"]');
                 const clienteValue = clienteElement ? clienteElement.textContent.trim() : null;
-                
+
                 const dataElement = targetRow.querySelector('td[swni="data_de_emissao"]');
                 const dataValue = dataElement ? dataElement.textContent.trim() : null;
-                
+
                 return {
                     cteNumber: cteNumber,
                     checkboxId: checkboxId,
@@ -274,13 +339,13 @@ class NotaFiscalStepSearchMixin:
         # Validar resultado
         if result.get('error'):
             raise Exception(f"Erro ao processar linha no JS: {result['error']}")
-        
+
         cte_number = result.get('cteNumber')
         checkbox_id = result.get('checkboxId')
-        
+
         if not cte_number or cte_number == '':
             raise Exception("Não foi possível encontrar número CT-e na linha (td[swni='no'] vazio)")
-        
+
         # Validação extra para garantir que não pegamos o cabeçalho
         if cte_number in ['N.º', 'Nº', 'No', 'Numero']:
              raise Exception(f"Erro: O valor extraído parece ser um cabeçalho: '{cte_number}'")
@@ -289,7 +354,7 @@ class NotaFiscalStepSearchMixin:
             raise Exception("Não foi possível encontrar ID do checkbox na linha")
 
         self.row_checkbox_id = checkbox_id
-        
+
         self.gui.log(f"✓ CT-e extraído: {cte_number}")
         self.gui.log(f"✓ ID da linha guardado: {checkbox_id}")
         self.gui.log(f"  - Talão: {result.get('talao', 'N/A')}")

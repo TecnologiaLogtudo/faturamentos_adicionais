@@ -64,11 +64,11 @@ class LoginWorkflow:
         login_url = 'https://logtudo.e-login.net/?message_collection_id=msg_collection_69654311370983.91998362'
 
         self.gui.log(f"Navegando para: {login_url}")
-        
+
         try:
             page.goto(login_url, wait_until='domcontentloaded', timeout=15000)
             self.gui.log("Página de login carregada")
-            
+
             # Aguardar renderização rápida (load)
             try:
                 page.wait_for_load_state('load', timeout=3000)
@@ -102,14 +102,14 @@ class LoginWorkflow:
             usuario_selector = 'input[name="usuario"]'
             self.gui.log(f"Aguardando campo de usuário...")
             page.wait_for_selector(usuario_selector, state='visible', timeout=10000)
-            
+
             self.gui.log(f"Preenchendo usuário...")
             page.locator(usuario_selector).scroll_into_view_if_needed()
             page.wait_for_timeout(300)
             page.click(usuario_selector, force=True)
             page.wait_for_timeout(200)
             page.fill(usuario_selector, settings['username'])
-            
+
             self.gui.log(f"Usuário preenchido: {settings['username']}")
             self.delay.custom(1000)
 
@@ -117,17 +117,17 @@ class LoginWorkflow:
             senha_selector = 'input[name="senha"]'
             self.gui.log(f"Aguardando campo de senha...")
             page.wait_for_selector(senha_selector, state='visible', timeout=10000)
-            
+
             self.gui.log(f"Preenchendo senha...")
             page.locator(senha_selector).scroll_into_view_if_needed()
             page.wait_for_timeout(300)
             page.click(senha_selector, force=True)
             page.wait_for_timeout(200)
             page.fill(senha_selector, settings['password'])
-            
+
             self.gui.log("Senha preenchida")
             self.delay.custom(50)
-            
+
         except Exception as e:
             raise Exception(f"Erro ao preencher credenciais: {str(e)}")
 
@@ -164,52 +164,52 @@ class LoginWorkflow:
         self.delay.custom(1000)
 
     def wait_for_login_complete(self, page):
-        """Aguarda login ser completado - versão otimizada"""
+        """Só confirma o login quando existe evidência de página autenticada."""
         self.gui.log("Aguardando autenticação completa...")
 
-        # Primeiro: aguardar que o campo de login desapareça (mais rápido - ~1-2s)
-        try:
-            page.wait_for_selector('input[name="usuario"]', state='hidden', timeout=5000)
-            self.gui.log("✓ Autenticação confirmada")
-            return
-        except Exception:
-            pass
+        authenticated_paths = ['trans_conhecimento', 'principal', 'dashboard']
 
-        # Segundo: verificar mudança de URL para página logada (rápido - ~1s)
+        # A URL autenticada é a evidência principal. O desaparecimento do campo
+        # de usuário, isoladamente, pode ocorrer durante redirects ou avisos.
         try:
             page.wait_for_url(
-                lambda url: any(path in url for path in ['trans_conhecimento', 'principal', 'dashboard']),
-                timeout=3000
+                lambda url: any(path in url for path in authenticated_paths),
+                timeout=12000,
             )
-            self.gui.log("✓ Login confirmado pela URL")
+            self.gui.log("✓ Autenticação confirmada pela URL")
             return
         except Exception:
             pass
 
-        # Terceiro: aguardar carregamento mínimo
+        # Algumas versões permanecem em outra URL após o login. Nesse caso, o
+        # menu do usuário autenticado é uma segunda evidência válida.
         try:
-            page.wait_for_load_state('load', timeout=2000)
+            page.wait_for_selector(
+                'i.fas.fa-chevron-down.chevronicon',
+                state='visible',
+                timeout=5000,
+            )
+            self.gui.log("✓ Autenticação confirmada pelo menu do usuário")
+            return
         except Exception:
             pass
 
-        # Verificação final rápida
         try:
             current_url = page.url
-            if any(path in current_url for path in ['trans_conhecimento', 'principal', 'dashboard']):
-                self.gui.log("✓ Login confirmado")
-                return
-        except:
-            pass
+            login_visible = page.is_visible('input[name="usuario"]')
+        except Exception:
+            current_url = "desconhecida"
+            login_visible = False
 
-        self.gui.log("Login concluído", level="debug")
-
-        # Aguardar extra para garantir carregamento completo
-        self.delay.page_load()
+        raise Exception(
+            "Autenticação não foi confirmada: nenhuma URL ou elemento de sessão "
+            f"autenticada apareceu; url={current_url}; loginVisible={login_visible}"
+        )
 
     def wait_for_field(self, page, selector):
         """Espera por campo de formulário com melhor tratamento"""
         self.gui.log(f"Aguardando campo: {selector}", level="debug")
-        
+
         try:
             element = page.wait_for_selector(selector, state='visible', timeout=10000)
 
@@ -301,15 +301,15 @@ class LoginWorkflow:
                 Object.defineProperty(navigator, 'webdriver', {
                     get: () => false,
                 });
-                
+
                 Object.defineProperty(navigator, 'plugins', {
                     get: () => [1, 2, 3, 4, 5],
                 });
-                
+
                 Object.defineProperty(navigator, 'languages', {
                     get: () => ['pt-BR', 'pt', 'en-US', 'en'],
                 });
-                
+
                 window.chrome = {
                     runtime: {}
                 };
@@ -321,23 +321,43 @@ class LoginWorkflow:
     def navigate_to_conhecimentos(self, page):
         """Navega para página de Conhecimentos após login bem-sucedido"""
         conhecimentos_url = 'https://logtudo.e-login.net/versoes/versao5.0/rotinas/c.php?id=trans_conhecimento&menu=s'
-        
+
         self.gui.log(f"Navegando para página de Conhecimentos...")
         self.gui.log(f"URL: {conhecimentos_url}")
-        
+
         try:
             # Navegar para a página de conhecimentos
             page.goto(conhecimentos_url, wait_until='domcontentloaded', timeout=15000)
             self.gui.log("Página de Conhecimentos carregada (DOM pronto)")
-            
+
             # Aguardar carregamento de rede completo
             self.gui.log("Aguardando renderização da página...")
             try:
                 page.wait_for_load_state('load', timeout=5000)
             except Exception:
                 pass
-            
+
+            # DOM/load não garantem que o conteúdo assíncrono da rotina já foi
+            # renderizado. Só liberar o processamento quando a área de busca
+            # existir; o campo pode estar oculto porque o filtro está fechado.
+            try:
+                page.wait_for_selector(
+                    'div.rg-busca-rapida, input[name="busca_nDoc"]',
+                    state='attached',
+                    timeout=15000,
+                )
+            except Exception as error:
+                current_url = getattr(page, 'url', 'desconhecida')
+                try:
+                    login_visible = page.is_visible('input[name="usuario"]')
+                except Exception:
+                    login_visible = False
+                raise Exception(
+                    "Tela de Conhecimentos carregou sem a área de busca: "
+                    f"url={current_url}; loginVisible={login_visible}; erro={error}"
+                ) from error
+
             self.gui.log("Página de Conhecimentos pronta", level="success")
-            
+
         except Exception as e:
             raise Exception(f"Erro ao navegar para Conhecimentos: {str(e)}")

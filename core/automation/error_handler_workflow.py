@@ -1,8 +1,4 @@
 
-import re
-import time
-from playwright.sync_api import Page, expect
-import re
 from playwright.sync_api import Page, expect
 from core.automation.login_workflow import LoginWorkflow
 
@@ -21,17 +17,25 @@ class ErrorHandlerWorkflow:
         """
         try:
             self.gui.log("An error occurred. Initiating logout and restart procedure.", level='warning')
-            
+
+            # Se a sessão já expirou, não existe menu de usuário para abrir.
+            if page.is_visible('input[name="usuario"]'):
+                self.gui.log(
+                    "Página de login já está visível; logout não é necessário.",
+                    level='warning',
+                )
+                return
+
             # Open user menu dropdown
             dropdown_selector = 'i.fas.fa-chevron-down.chevronicon'
             self.gui.log("Opening user menu...")
-            page.locator(dropdown_selector).click()
+            page.locator(dropdown_selector).click(timeout=5000)
             page.wait_for_timeout(1000)
 
             # Click on 'Sair' to logout
             logout_selector = 'p.regular-small-text:has-text("Sair")'
             self.gui.log("Clicking 'Sair' to log out...")
-            page.locator(logout_selector).click()
+            page.locator(logout_selector).click(timeout=5000)
 
             # Wait for the login page to be rendered by checking for the username field
             self.gui.log("Waiting for logout to complete and login page to appear.")
@@ -39,13 +43,26 @@ class ErrorHandlerWorkflow:
             self.gui.log("Logout successful. Ready to restart.", level='success')
 
         except Exception as e:
-            self.gui.log(f"FATAL: Could not execute the logout and restart procedure. Error: {e}", level='error')
+            current_url = getattr(page, 'url', 'desconhecida')
+            self.gui.log(
+                "Não foi possível concluir o logout pelo menu; "
+                f"url={current_url}; erro={e}",
+                level='warning',
+            )
             raise
 
     def handle_recovery(self, page: Page, login_workflow: LoginWorkflow, login_settings: dict):
         self.gui.log("Starting error recovery process...", level='info')
-        self._logout(page)
-        
+        try:
+            self._logout(page)
+        except Exception:
+            # O próprio fluxo de login navega para uma URL conhecida. Uma
+            # alteração no seletor do menu não deve impedir essa tentativa.
+            self.gui.log(
+                "Prosseguindo com a recuperação pela URL de login conhecida.",
+                level='warning',
+            )
+
         self.gui.log("Attempting to log back in...", level='info')
         login_workflow.execute(page, login_settings)
         self.gui.log("Login re-established successfully.", level='success')
