@@ -168,6 +168,10 @@ class NotaFiscalStepSearchMixin:
                 'input[name="busca_transp_conhecimentoTransporteReais_nroConhecimento"]',
                 "N.º Conhecimento",
             ),
+            (
+                'input[name="busca_transp_mercadoriasConhecimento_numNotaFiscal"]',
+                "N.º NF-e",
+            ),
         ]
 
         for selector, label in filtros_residuais:
@@ -227,6 +231,11 @@ class NotaFiscalStepSearchMixin:
                         level="warning",
                     )
 
+        # Garantir que o Período Emissão esteja em "Todos" para não ocultar CT-es com mais de 30 dias.
+        if not self._set_tag("expand_filter.set_periodo_todos"):
+            return
+        self._set_periodo_emissao_todos(page)
+
         if not self._set_tag("expand_filter.delay_before_filter"):
             return
         self.delay.custom(self.interaction_delay * 2)
@@ -262,6 +271,62 @@ class NotaFiscalStepSearchMixin:
         self.delay.custom(self.network_delay)
         self.steps.append(f"Pesquisou nota fiscal: {nf_search}")
 
+
+    def _set_periodo_emissao_todos(self, page):
+        """Define o filtro Período Emissão para 'Todos' antes de pesquisar a NF."""
+        selector = 'select[name="busca_periodoDtEmissao"]'
+        try:
+            fields = page.locator(selector)
+            if fields.count() == 0:
+                self.gui.log("Campo 'Período Emissão' não encontrado no filtro.", level="debug")
+                return
+
+            field = fields.first
+            current_value = field.input_value(timeout=1000).strip()
+            if current_value == "todos":
+                self.gui.log("Campo 'Período Emissão' já está em 'Todos'.", level="debug")
+                return
+        except Exception as e:
+            self.gui.log(
+                f"Não foi possível ler o campo 'Período Emissão'. Seguindo sem bloquear: {e}",
+                level="warning",
+            )
+            return
+
+        try:
+            field.select_option(value="todos")
+            self.gui.log("Campo 'Período Emissão' ajustado para 'Todos'.")
+            self.delay.custom(self.interaction_delay // 2)
+        except Exception as e:
+            self.gui.log(
+                f"Falha ao ajustar 'Período Emissão' via Playwright. Tentando JavaScript: {e}",
+                level="warning",
+            )
+            try:
+                updated = page.evaluate(
+                    '''(selector) => {
+                        const field = document.querySelector(selector);
+                        if (!field) return false;
+                        field.value = "todos";
+                        field.dispatchEvent(new Event("input", { bubbles: true }));
+                        field.dispatchEvent(new Event("change", { bubbles: true }));
+                        return field.value === "todos";
+                    }''',
+                    selector,
+                )
+                if updated:
+                    self.gui.log("Campo 'Período Emissão' ajustado para 'Todos' via JavaScript.")
+                    self.delay.custom(self.interaction_delay // 2)
+                else:
+                    self.gui.log(
+                        "Campo 'Período Emissão' não pôde ser ajustado via JavaScript. Seguindo sem bloquear.",
+                        level="warning",
+                    )
+            except Exception as js_error:
+                self.gui.log(
+                    f"Não foi possível ajustar 'Período Emissão'. Seguindo sem bloquear: {js_error}",
+                    level="warning",
+                )
 
     def wait_for_results_and_get_cte(self, page):
         """
@@ -303,6 +368,10 @@ class NotaFiscalStepSearchMixin:
                 }
 
                 if (!targetRow) {
+                    const bodyText = document.body ? document.body.innerText : '';
+                    if (bodyText.includes('Nenhum registro encontrado')) {
+                        return { error: "Nenhum registro encontrado para a nota fiscal pesquisada" };
+                    }
                     // Fallback para segunda linha se existir
                     if (rows.length > 1) targetRow = rows[1];
                     else if (rows.length === 1) targetRow = rows[0];
