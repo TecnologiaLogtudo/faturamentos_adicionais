@@ -51,6 +51,27 @@ class ErrorHandlerWorkflow:
             )
             raise
 
+    def _cleanup_context_session(self, page: Page):
+        """Fecha abas secundárias e limpa cookies antes de reautenticar."""
+        context = getattr(page, 'context', None)
+        if not context:
+            return
+
+        try:
+            for extra_page in list(getattr(context, 'pages', []) or []):
+                if extra_page is not page:
+                    try:
+                        extra_page.close()
+                    except Exception:
+                        pass
+        except Exception as e:
+            self.gui.log(f"Aviso ao fechar abas extras na recuperação: {e}", level='warning')
+
+        try:
+            context.clear_cookies()
+        except Exception as e:
+            self.gui.log(f"Aviso ao limpar cookies na recuperação: {e}", level='warning')
+
     def handle_recovery(self, page: Page, login_workflow: LoginWorkflow, login_settings: dict):
         self.gui.log("Starting error recovery process...", level='info')
         try:
@@ -63,6 +84,7 @@ class ErrorHandlerWorkflow:
                 level='warning',
             )
 
+        self._cleanup_context_session(page)
         self.gui.log("Attempting to log back in...", level='info')
         login_workflow.execute(page, login_settings)
         self.gui.log("Login re-established successfully.", level='success')

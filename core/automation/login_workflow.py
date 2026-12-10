@@ -167,7 +167,7 @@ class LoginWorkflow:
         """Só confirma o login quando existe evidência de página autenticada."""
         self.gui.log("Aguardando autenticação completa...")
 
-        authenticated_paths = ['trans_conhecimento', 'principal', 'dashboard']
+        authenticated_paths = ['trans_conhecimento', 'area_trabalho', 'principal', 'dashboard']
 
         # A URL autenticada é a evidência principal. O desaparecimento do campo
         # de usuário, isoladamente, pode ocorrer durante redirects ou avisos.
@@ -201,10 +201,30 @@ class LoginWorkflow:
             current_url = "desconhecida"
             login_visible = False
 
+        portal_msg = self._extract_login_error_message(page)
+        msg_suffix = f"; portalMsg={portal_msg}" if portal_msg else ""
+
         raise Exception(
             "Autenticação não foi confirmada: nenhuma URL ou elemento de sessão "
-            f"autenticada apareceu; url={current_url}; loginVisible={login_visible}"
+            f"autenticada apareceu; url={current_url}; loginVisible={login_visible}{msg_suffix}"
         )
+
+    def _extract_login_error_message(self, page):
+        """Extrai eventual mensagem de erro exibida pelo portal na tela de login."""
+        try:
+            msg = page.evaluate("""() => {
+                const el = document.querySelector('p.error-message');
+                if (el && el.innerText && el.innerText.trim()) {
+                    return el.innerText.trim();
+                }
+                if (typeof MENSAGEM === 'string' && MENSAGEM.trim()) {
+                    return MENSAGEM.trim();
+                }
+                return '';
+            }""")
+            return str(msg or '').strip()
+        except Exception:
+            return ""
 
     def wait_for_field(self, page, selector):
         """Espera por campo de formulário com melhor tratamento"""
@@ -230,8 +250,9 @@ class LoginWorkflow:
     def wait_for_submit_button(self, page):
         """Espera por botão de submit"""
         button_selectors = [
-            'input[type="submit"]',
+            '#botaoSubmit',
             'button[type="submit"]',
+            'input[type="submit"]',
             '.classBotao',
             'input[value*="Entrar"]',
             'input[value*="Login"]'
