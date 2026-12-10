@@ -38,7 +38,7 @@ def _make_workflow():
 
 def _make_mock_page(periodo_value="30", select_raises=False):
     page = MagicMock()
-    page.evaluate.return_value = False  # filter already open
+    page.evaluate.return_value = {"filterPresent": True, "inputVisible": True}
 
     nf_locator = MagicMock()
     nf_locator.count.return_value = 1
@@ -94,7 +94,7 @@ def test_expand_filter_skips_select_when_already_todos():
 def test_expand_filter_uses_js_fallback_when_select_option_fails():
     wf = _make_workflow()
     page, _, periodo_field = _make_mock_page(periodo_value="30", select_raises=True)
-    page.evaluate.side_effect = [False, True]
+    page.evaluate.side_effect = [{"filterPresent": True, "inputVisible": True}, True]
 
     wf.expand_filter_and_search(page, "139618")
 
