@@ -1266,7 +1266,7 @@ class JobStore:
         return self.files[file_id]
 
     def create_job(self, payload: Dict[str, Any]) -> Job:
-        job_id = str(uuid.uuid4())
+        job_id = _generate_job_id()
         job = Job(id=job_id)
         job.file_id = payload["file_id"]
         file_data = self.get_file(job.file_id)
@@ -1484,6 +1484,37 @@ async def _startup() -> None:
 
 def _session_token(request: Request) -> str:
     return (request.headers.get("X-Session-Token") or "").strip()
+
+
+_job_id_lock = threading.Lock()
+
+
+def _generate_job_id() -> str:
+    """Generate sequential daily batch ID in ddmmaaaa-xxx format (e.g. 14122026-001)."""
+    prefix = f"{datetime.now().strftime('%d%m%Y')}-"
+    with _job_id_lock:
+        max_seq = 0
+        try:
+            with SessionLocal() as db:
+                existing_ids = (
+                    db.query(JobRun.id)
+                    .filter(JobRun.id.like(f"{prefix}%"))
+                    .all()
+                )
+                for (jid,) in existing_ids:
+                    suffix = str(jid or "")[len(prefix):]
+                    if suffix.isdigit():
+                        max_seq = max(max_seq, int(suffix))
+        except Exception:
+            pass
+
+        for jid in store.jobs.keys():
+            if str(jid).startswith(prefix):
+                suffix = str(jid)[len(prefix):]
+                if suffix.isdigit():
+                    max_seq = max(max_seq, int(suffix))
+
+        return f"{prefix}{max_seq + 1:03d}"
 
 
 def _check_concurrency_limits(session_token: str) -> None:
@@ -2403,7 +2434,7 @@ def upload_and_validate_job(
         except Exception:
             pass
 
-    job_id = f"{datetime.now().strftime('%d%m%y')}-{str(uuid.uuid4())[:6]}"
+    job_id = _generate_job_id()
     missing_columns, valid_count, invalid_count, row_errors, items = _validate_rows_and_build_items(
         job_id, headers, data, auto_mapping
     )

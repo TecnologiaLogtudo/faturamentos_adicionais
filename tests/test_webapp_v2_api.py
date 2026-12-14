@@ -1,4 +1,6 @@
 import io
+import re
+from datetime import datetime
 from openpyxl import Workbook
 from fastapi.testclient import TestClient
 
@@ -126,3 +128,27 @@ def test_concurrency_limits_and_websocket(monkeypatch):
 
     with client.websocket_connect("/ws/jobs/ws-test-1") as ws:
         assert ws is not None
+
+
+def test_sequential_job_id_format():
+    ensure_schema_updates(engine)
+    client = TestClient(app)
+    expected_prefix = datetime.now().strftime("%d%m%Y")
+    content = _build_xlsx_bytes([["12345", "Descarga", "150.00", "999", "TR-1", ""]])
+
+    res1 = client.post(
+        "/api/jobs/upload-and-validate",
+        files={"file": ("lote_seq.xlsx", content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    res2 = client.post(
+        "/api/jobs/upload-and-validate",
+        files={"file": ("lote_seq.xlsx", content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert res1.status_code == 200
+    assert res2.status_code == 200
+
+    id1 = res1.json()["job_id"]
+    id2 = res2.json()["job_id"]
+    assert re.match(rf"^{expected_prefix}-\d{{3}}$", id1), id1
+    assert re.match(rf"^{expected_prefix}-\d{{3}}$", id2), id2
+    assert int(id2.split("-")[1]) == int(id1.split("-")[1]) + 1
