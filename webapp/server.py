@@ -25,7 +25,7 @@ from pathlib import Path
 from queue import Queue, Empty
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, Request, Depends, Form
+from fastapi import FastAPI, File, HTTPException, UploadFile, Request, Depends, Form, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -39,7 +39,7 @@ from core.services.excel_reader import ExcelReader
 from core.services.spreadsheet_writer import SpreadsheetWriter
 from core.utils.delay import Delay
 from core.utils.error_handler import ErrorHandler
-from webapp.db import SessionLocal, Base, engine, DATABASE_URL
+from webapp.db import SessionLocal, Base, engine, DATABASE_URL, ensure_schema_updates
 
 try:
     from dotenv import load_dotenv
@@ -47,21 +47,29 @@ except Exception:
     load_dotenv = None
 
 if load_dotenv:
-    load_dotenv()
-from webapp.models import JobRun, JobAction, JobStep, JobError, JobArtifact, BrowserLog
+    try:
+        load_dotenv()
+    except Exception as exc:
+        print(f"[startup] aviso ao carregar .env: {exc}")
+from webapp.models import JobRun, JobAction, JobStep, JobError, JobArtifact, BrowserLog, JobItem
 
 ROOT = Path(__file__).resolve().parent
 UPLOAD_DIR = ROOT / "uploads"
 EXPORT_DIR = ROOT / "exports"
 ARTIFACTS_DIR = EXPORT_DIR / "jobs"
 
-# Configura o diretório de build do frontend (/app/dist no Docker, fallback para webapp/static local)
-DIST_DIR = Path("/app/dist")
-if not DIST_DIR.exists():
+# Configura o diretório de build do frontend (/app/dist no Docker, web/dist em dev, fallback para webapp/static)
+_DOCKER_DIST = Path("/app/dist")
+_LOCAL_WEB_DIST = ROOT.parent / "web" / "dist"
+if (_DOCKER_DIST / "index.html").exists():
+    DIST_DIR = _DOCKER_DIST
+elif (_LOCAL_WEB_DIST / "index.html").exists():
+    DIST_DIR = _LOCAL_WEB_DIST
+else:
     DIST_DIR = ROOT / "static"
 
-MANUAL_DIR = DIST_DIR / "manual"
-ADMIN_DIR = DIST_DIR / "admin"
+MANUAL_DIR = DIST_DIR / "manual" if (DIST_DIR / "manual").exists() else ROOT / "static" / "manual"
+ADMIN_DIR = DIST_DIR / "admin" if (DIST_DIR / "admin").exists() else ROOT / "static" / "admin"
 KNOWN_ERRORS_PATH = Path(__file__).resolve().parent.parent / "config" / "known-errors.json"
 
 BASE_PATH_PLACEHOLDER = "__LOGTUDO_BASE_PATH__"
@@ -73,6 +81,7 @@ if APP_BASE_PATH != "/" and APP_BASE_PATH.endswith("/"):
 CLIENT_BASE_PATH = "" if APP_BASE_PATH == "/" else APP_BASE_PATH
 ADMIN_ROUTE = "/logs-FaturamentosAdicionais"
 RESET_LOGS_PASSWORD = os.getenv("LOG_RESET_PASSWORD") or os.getenv("ADMIN_PASS") or ""
+MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "4")))
 
 
 def _parse_env_bool(value: Optional[str], default: bool = True) -> bool:
@@ -114,6 +123,117 @@ UPLOAD_DIR = _ensure_writable_dir(UPLOAD_DIR, Path("/tmp/logtudo/uploads"), "upl
 EXPORT_DIR = _ensure_writable_dir(EXPORT_DIR, Path("/tmp/logtudo/exports"), "exports")
 ARTIFACTS_DIR = _ensure_writable_dir(ARTIFACTS_DIR, EXPORT_DIR / "jobs", "artifacts")
 ADMIN_DIR.mkdir(parents=True, exist_ok=True)
+RUNTIME_CONFIG_PATH = EXPORT_DIR / "runtime_config.json"
+
+DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
+    "default_uf": "Bahia",
+    "step_delay": 1500,
+    "page_timeout": 30000,
+    "network_delay": 3000,
+    "interaction_delay": 500,
+    "typing_delay": 75,
+}
+
+REQUIRED_COLUMNS: List[Dict[str, str]] = [
+    {"key": "nota_fiscal", "label": "Nota Fiscal"},
+    {"key": "tipo_adc", "label": "Tipo ADC"},
+    {"key": "valor_cte", "label": "Valor CT-e"},
+    {"key": "senha_ravex", "label": "Senha Ravex"},
+    {"key": "transporte", "label": "Transporte"},
+    {"key": "cte_output", "label": "Saída CT-e"},
+]
+
+CANONICAL_STATUS_MAP: Dict[str, str] = {
+    "idle": "PENDING",
+    "pending": "PENDING",
+    "running": "RUNNING",
+    "paused": "PAUSED",
+    "completed": "COMPLETED",
+    "error": "FAILED",
+    "failed": "FAILED",
+    "stopped": "CANCELLED",
+    "cancelled": "CANCELLED",
+}
+
+
+def _canonical_status(status: Optional[str]) -> str:
+    raw = str(status or "PENDING").strip()
+    upper = raw.upper()
+    if upper in {"PENDING", "RUNNING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED"}:
+        return upper
+    return CANONICAL_STATUS_MAP.get(raw.lower(), "PENDING")
+
+
+def _load_runtime_config() -> Dict[str, Any]:
+    cfg = dict(DEFAULT_RUNTIME_CONFIG)
+    if RUNTIME_CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                for k in DEFAULT_RUNTIME_CONFIG:
+                    if k in loaded and loaded[k] is not None:
+                        cfg[k] = loaded[k]
+        except Exception:
+            pass
+    cfg["max_concurrent_jobs"] = MAX_CONCURRENT_JOBS
+    return cfg
+
+
+def _save_runtime_config(updates: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = _load_runtime_config()
+    for k in DEFAULT_RUNTIME_CONFIG:
+        if k in updates and updates[k] is not None:
+            cfg[k] = updates[k]
+    persist = {k: cfg[k] for k in DEFAULT_RUNTIME_CONFIG}
+    RUNTIME_CONFIG_PATH.write_text(json.dumps(persist, ensure_ascii=False, indent=2), encoding="utf-8")
+    cfg["max_concurrent_jobs"] = MAX_CONCURRENT_JOBS
+    return cfg
+
+
+class WSManager:
+    """Thread-safe WebSocket connection manager per job_id."""
+
+    def __init__(self) -> None:
+        self._connections: Dict[str, List[WebSocket]] = {}
+        self._lock = threading.Lock()
+        self.main_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    async def connect(self, job_id: str, websocket: WebSocket) -> None:
+        await websocket.accept()
+        with self._lock:
+            self._connections.setdefault(job_id, []).append(websocket)
+
+    def disconnect(self, job_id: str, websocket: WebSocket) -> None:
+        with self._lock:
+            conns = self._connections.get(job_id, [])
+            if websocket in conns:
+                conns.remove(websocket)
+            if not conns and job_id in self._connections:
+                self._connections.pop(job_id, None)
+
+    async def broadcast(self, job_id: str, event: Dict[str, Any]) -> None:
+        with self._lock:
+            targets = list(self._connections.get(job_id, []))
+        dead: List[WebSocket] = []
+        for ws in targets:
+            try:
+                await ws.send_json(event)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(job_id, ws)
+
+    def broadcast_sync(self, job_id: str, event: Dict[str, Any]) -> None:
+        loop = self.main_loop
+        if not loop or loop.is_closed():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self.broadcast(job_id, event), loop)
+        except Exception:
+            pass
+
+
+ws_manager = WSManager()
 
 
 def _now_ts() -> str:
@@ -185,11 +305,30 @@ class Job:
     client_ip: str = ""
     user_agent: str = ""
     admin_actor: str = ""
+    session_token: str = ""
+    uf: str = ""
+    filename: str = ""
+    current_phase: str = "F1"
+    invalid_count: int = 0
+    active_item: Optional[Dict[str, Any]] = None
+    item_ids_by_row: Dict[int, str] = field(default_factory=dict)
 
     def add_log(self, level: str, message: str) -> None:
         entry = LogEntry(timestamp=_now_ts(), level=level, message=message)
         self.logs.append(entry)
         self.log_queue.put(entry)
+        ws_manager.broadcast_sync(
+            self.id,
+            {
+                "type": "log",
+                "data": {
+                    "timestamp": entry.timestamp,
+                    "level": entry.level,
+                    "phase": self.current_phase,
+                    "message": entry.message,
+                },
+            },
+        )
 
 
 class JobRunner:
@@ -284,17 +423,105 @@ class JobRunner:
                 )
             )
 
-    def _record_artifact(self, artifact_type: str, file_path: str) -> None:
+    def _record_artifact(self, artifact_type: str, file_path: str) -> Optional[str]:
         if not self.job_run_id:
-            return
+            return None
+        artifact_id = str(uuid.uuid4())
         with self._db() as db:
             db.add(
                 JobArtifact(
+                    id=artifact_id,
                     job_id=self.job_run_id,
                     type=artifact_type,
                     file_path=file_path,
                 )
             )
+        return artifact_id
+
+    def _set_phase(self, phase: str) -> None:
+        self.job.current_phase = phase
+        if self.job_run_id:
+            try:
+                with self._db() as db:
+                    jr = db.get(JobRun, self.job_run_id)
+                    if jr:
+                        jr.current_phase = phase
+            except Exception:
+                pass
+        ws_manager.broadcast_sync(
+            self.job.id,
+            {
+                "type": "phase",
+                "data": {"phase": phase, "active_item": self.job.active_item},
+            },
+        )
+
+    def _broadcast_progress(self) -> None:
+        success_count = len([r for r in self.job.results if r.get("status") == "success"])
+        error_count = len([r for r in self.job.results if r.get("status") == "error"])
+        total = self.job.total_steps or len(self.job.data)
+        ws_manager.broadcast_sync(
+            self.job.id,
+            {
+                "type": "progress",
+                "data": {
+                    "status": _canonical_status(self.job.status),
+                    "current_phase": self.job.current_phase,
+                    "percent": round((self.job.progress or 0.0) / 100.0, 4),
+                    "success_count": success_count,
+                    "error_count": error_count,
+                    "total_items": total,
+                    "active_item": self.job.active_item,
+                },
+            },
+        )
+
+    def _sync_job_item(
+        self,
+        row_idx: int,
+        status: str,
+        cte_gerado: Optional[str] = None,
+        message: Optional[str] = None,
+        raw_error: Optional[str] = None,
+        screenshot_artifact_id: Optional[str] = None,
+    ) -> None:
+        item_id = self.job.item_ids_by_row.get(row_idx)
+        if not item_id:
+            return
+        payload_data: Dict[str, Any] = {
+            "id": item_id,
+            "row_number": row_idx + 1,
+            "status": status,
+        }
+        try:
+            with self._db() as db:
+                item = db.get(JobItem, item_id)
+                if item:
+                    item.status = status
+                    if cte_gerado is not None:
+                        item.cte_gerado = cte_gerado
+                    if message is not None:
+                        item.message = message
+                    if raw_error is not None:
+                        item.raw_error = raw_error
+                    if screenshot_artifact_id is not None:
+                        item.screenshot_artifact_id = screenshot_artifact_id
+                    item.updated_at = datetime.utcnow()
+                    payload_data.update(
+                        {
+                            "nota_fiscal": item.nota_fiscal,
+                            "tipo_adc": item.tipo_adc,
+                            "valor_cte": item.valor_cte,
+                            "transporte": item.transporte,
+                            "cte_gerado": item.cte_gerado,
+                            "message": item.message,
+                            "raw_error": item.raw_error,
+                            "screenshot_artifact_id": item.screenshot_artifact_id,
+                        }
+                    )
+        except Exception:
+            pass
+        ws_manager.broadcast_sync(self.job.id, {"type": "item", "data": payload_data})
 
     def _record_browser_log(self, level: str, message: str, log_type: str, url: Optional[str] = None) -> None:
         if not self.job_run_id:
@@ -540,7 +767,8 @@ class JobRunner:
 
     def run(self) -> None:
         self.job.is_running = True
-        self.job.status = "running"
+        self.job.status = "RUNNING"
+        self.job.current_phase = "F1"
         self.log("Iniciando automacao...", level="info")
 
         try:
@@ -548,20 +776,43 @@ class JobRunner:
             artifacts_dir.mkdir(parents=True, exist_ok=True)
 
             with self._db() as db:
-                job_run = JobRun(
-                    id=self.job.id,
-                    started_at=datetime.utcnow(),
-                    status="running",
-                    username=self.job.settings.get("username"),
-                    ip=self.job.client_ip,
-                    user_agent=self.job.user_agent,
-                    totals=len(self.job.data),
-                    settings_snapshot=self.job.settings_snapshot,
-                )
-                db.add(job_run)
+                job_run = db.get(JobRun, self.job.id)
+                if job_run:
+                    job_run.started_at = datetime.utcnow()
+                    job_run.status = "RUNNING"
+                    job_run.username = self.job.settings.get("username")
+                    job_run.ip = self.job.client_ip
+                    job_run.user_agent = self.job.user_agent
+                    job_run.totals = len(self.job.data)
+                    job_run.settings_snapshot = self.job.settings_snapshot
+                    job_run.uf = self.job.uf or self.job.settings.get("uf")
+                    job_run.executar_envios = 1 if self.job.execute_envios else 0
+                    job_run.current_phase = "F1"
+                    if self.job.filename:
+                        job_run.filename = self.job.filename
+                    if self.job.session_token:
+                        job_run.session_token = self.job.session_token
+                else:
+                    job_run = JobRun(
+                        id=self.job.id,
+                        started_at=datetime.utcnow(),
+                        status="RUNNING",
+                        username=self.job.settings.get("username"),
+                        ip=self.job.client_ip,
+                        user_agent=self.job.user_agent,
+                        totals=len(self.job.data),
+                        settings_snapshot=self.job.settings_snapshot,
+                        filename=self.job.filename or (Path(self.job.file_path).name if self.job.file_path else None),
+                        session_token=self.job.session_token or None,
+                        uf=self.job.uf or self.job.settings.get("uf"),
+                        executar_envios=1 if self.job.execute_envios else 0,
+                        current_phase="F1",
+                    )
+                    db.add(job_run)
                 self.job_run_id = job_run.id
 
             self._record_action("start")
+            self._broadcast_progress()
 
             self.controller = PlaywrightController()
             self.controller.start(headless=PLAYWRIGHT_HEADLESS, record_video_dir=str(artifacts_dir))
@@ -608,6 +859,7 @@ class JobRunner:
             login_wf = LoginWorkflow(self.delay, self, self.error_handler)
             nota_wf = NotaFiscalWorkflow(self.delay, self, self.error_handler)
             error_workflow = ErrorHandlerWorkflow(self, self.delay)
+            self._set_phase("F2")
             self.log("Realizando login...", level="info")
             with self.step("Login"):
                 login_wf.execute(self.controller.page, self.job.settings)
@@ -712,6 +964,15 @@ class JobRunner:
                 )
 
                 self.job.current_nf = nota_fiscal or "N/A"
+                self.job.active_item = {
+                    "row_number": idx + 1,
+                    "nota_fiscal": nota_fiscal,
+                    "tipo_adc": tipo_adc,
+                    "transporte": transporte,
+                }
+                self._set_phase("F3")
+                self._sync_job_item(idx, "Em Processamento", message="Buscando nota fiscal no BSoft...")
+                self._broadcast_progress()
                 self.log(
                     f"Processando registro {idx+1}/{len(self.job.data)} - NF: {nota_fiscal}",
                     level="info",
@@ -734,6 +995,7 @@ class JobRunner:
                     }
                     cte_result = None
                     try:
+                        self._set_phase("F4")
                         with self.step("Processar NF", {"nf": nota_fiscal, "index": idx + 1}):
                             cte_result = nota_wf.execute(self.controller.page, payload)
                     except Exception as e:
@@ -772,7 +1034,7 @@ class JobRunner:
                                     f"Falha no error handler: {recovery_e}",
                                     level="error",
                                 )
-                                self.job.status = "error"
+                                self.job.status = "FAILED"
                                 self.job.is_running = False
                                 result = {
                                     "status": "error",
@@ -783,6 +1045,13 @@ class JobRunner:
                                     "timestamp": _now_ts(),
                                 }
                                 self.job.results.append(result)
+                                self._sync_job_item(
+                                    idx,
+                                    "Erro",
+                                    message=str(recovery_e),
+                                    raw_error=str(recovery_e),
+                                )
+                                self._broadcast_progress()
                                 break
 
                             result = {
@@ -794,9 +1063,17 @@ class JobRunner:
                                 "timestamp": _now_ts(),
                             }
                             self.job.results.append(result)
+                            self._sync_job_item(
+                                idx,
+                                "Erro",
+                                message=error_message,
+                                raw_error=error_message,
+                            )
+                            self._broadcast_progress()
                             filter_expanded = False
                             continue
 
+                    self._set_phase("F5")
                     cte_number = cte_result.get("cte_number", "")
                     result = {
                         "status": "success",
@@ -807,6 +1084,13 @@ class JobRunner:
                         "timestamp": _now_ts(),
                     }
                     self.job.results.append(result)
+                    self._sync_job_item(
+                        idx,
+                        "Concluído",
+                        cte_gerado=str(cte_number or ""),
+                        message="Processado com sucesso",
+                    )
+                    self._broadcast_progress()
 
                     filter_expanded = True
 
@@ -826,6 +1110,7 @@ class JobRunner:
                     self.delay.custom(int(self.job.settings.get("step_delay", 1500)))
                 except Exception as e:
                     self.log(f"Erro ao processar registro: {e}", level="error")
+                    screenshot_art_id = None
                     try:
                         if self.controller and self.controller.page:
                             artifacts_dir = ARTIFACTS_DIR / self.job.id
@@ -833,7 +1118,7 @@ class JobRunner:
                             nf_safe = nota_fiscal.replace("/", "_").replace("\\", "_") if nota_fiscal else "sem_nf"
                             screenshot_path = str((artifacts_dir / f"erro_{idx+1}_{nf_safe}.png").resolve())
                             self.controller.page.screenshot(path=screenshot_path, full_page=True)
-                            self._record_artifact("screenshot", screenshot_path)
+                            screenshot_art_id = self._record_artifact("screenshot", screenshot_path)
                     except Exception:
                         pass
                     result = {
@@ -845,16 +1130,24 @@ class JobRunner:
                         "timestamp": _now_ts(),
                     }
                     self.job.results.append(result)
+                    self._sync_job_item(
+                        idx,
+                        "Erro",
+                        message=str(e),
+                        raw_error=str(e),
+                        screenshot_artifact_id=screenshot_art_id,
+                    )
+                    self._broadcast_progress()
 
             if self.job.stop_requested:
-                self.job.status = "stopped"
+                self.job.status = "CANCELLED"
                 self.log("Automacao interrompida pelo usuario.", level="warning")
-            elif self.job.status != "error":
-                self.job.status = "completed"
+            elif _canonical_status(self.job.status) != "FAILED":
+                self.job.status = "COMPLETED"
                 self.log("Automacao concluida!", level="success")
 
         except Exception as e:
-            self.job.status = "error"
+            self.job.status = "FAILED"
             self.log(f"Erro critico na automacao: {repr(e)}", level="error")
             self.log(traceback.format_exc(), level="error")
             self._record_error(str(e), traceback.format_exc(), {"stage": "run"})
@@ -889,15 +1182,18 @@ class JobRunner:
                 job_run = db.get(JobRun, self.job.id)
                 if job_run:
                     job_run.ended_at = datetime.utcnow()
-                    job_run.status = self.job.status
+                    job_run.status = _canonical_status(self.job.status)
+                    job_run.current_phase = self.job.current_phase
                     total = len(self.job.results)
                     success_count = len([r for r in self.job.results if r.get("status") == "success"])
                     error_count = len([r for r in self.job.results if r.get("status") == "error"])
-                    job_run.totals = total
+                    job_run.totals = total or job_run.totals
                     job_run.success_count = success_count
                     job_run.error_count = error_count
                     if job_run.started_at and job_run.ended_at:
                         job_run.duration_sec = (job_run.ended_at - job_run.started_at).total_seconds()
+            self.job.active_item = None
+            self._broadcast_progress()
 
     def _save_spreadsheet_partial(self) -> None:
         if not SAVE_CTE_TO_SPREADSHEET:
@@ -1179,10 +1475,178 @@ def _resolve_artifact_disk_path(file_path: str, job_id: Optional[str] = None) ->
 
 
 @app.on_event("startup")
-def _startup() -> None:
+async def _startup() -> None:
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL nao configurado")
-    Base.metadata.create_all(bind=engine)
+    ensure_schema_updates(engine)
+    ws_manager.main_loop = asyncio.get_running_loop()
+
+
+def _session_token(request: Request) -> str:
+    return (request.headers.get("X-Session-Token") or "").strip()
+
+
+def _check_concurrency_limits(session_token: str) -> None:
+    active_jobs = [j for j in store.jobs.values() if j.is_running or j.is_paused]
+    if session_token:
+        for job in active_jobs:
+            if job.session_token == session_token:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Você já possui um lote em andamento nesta sessão. Aguarde ou cancele antes de iniciar outro.",
+                )
+    if len(active_jobs) >= MAX_CONCURRENT_JOBS:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Limite simultâneo do servidor atingido ({MAX_CONCURRENT_JOBS} lotes ativos). Tente novamente em instantes.",
+        )
+
+
+def _safe_cell(row: List[Any], idx: Optional[int]) -> str:
+    if not isinstance(idx, int) or idx < 0 or idx >= len(row):
+        return ""
+    val = row[idx]
+    if val is None:
+        return ""
+    text = str(val).strip()
+    return "" if text.lower() in ("nan", "none") else text
+
+
+def _validate_rows_and_build_items(
+    job_id: str,
+    headers: List[str],
+    data: List[List[Any]],
+    mapping: Dict[str, Any],
+) -> tuple[List[str], int, int, List[Dict[str, Any]], List[JobItem]]:
+    total_cols = len(headers)
+    missing_columns: List[str] = []
+    for col_def in REQUIRED_COLUMNS:
+        idx = mapping.get(col_def["key"])
+        if not isinstance(idx, int) or idx < 0 or idx >= total_cols:
+            missing_columns.append(col_def["key"])
+
+    row_errors: List[Dict[str, Any]] = []
+    items: List[JobItem] = []
+    valid_count = 0
+    invalid_count = 0
+
+    nf_idx = mapping.get("nota_fiscal")
+    adc_idx = mapping.get("tipo_adc")
+    val_idx = mapping.get("valor_cte")
+    ravex_idx = mapping.get("senha_ravex")
+    transp_idx = mapping.get("transporte")
+    cte_idx = mapping.get("cte_output")
+
+    for row_idx, row in enumerate(data):
+        row_num = row_idx + 1
+        nota_fiscal = _safe_cell(row, nf_idx)
+        tipo_adc = _safe_cell(row, adc_idx)
+        valor_cte = _safe_cell(row, val_idx)
+        senha_ravex = _safe_cell(row, ravex_idx)
+        transporte = _safe_cell(row, transp_idx)
+        cte_gerado = _safe_cell(row, cte_idx)
+
+        issues: List[str] = []
+        if not missing_columns:
+            if not nota_fiscal:
+                issues.append("Nota Fiscal ausente")
+            if not tipo_adc:
+                issues.append("Tipo ADC ausente")
+        else:
+            issues.append("Mapeamento de colunas incompleto")
+
+        if cte_gerado and cte_gerado not in ("0", "0.0"):
+            status = "Concluído"
+            msg = f"Já processado anteriormente (CT-e {cte_gerado})"
+            valid_count += 1
+        elif issues:
+            status = "Falha na Validação"
+            msg = "; ".join(issues)
+            invalid_count += 1
+            row_errors.append({"row": row_num, "nota_fiscal": nota_fiscal, "reason": msg})
+        else:
+            status = "Pendente"
+            msg = "Pronto para processamento"
+            valid_count += 1
+
+        raw_obj = {headers[i] if i < len(headers) else f"col_{i}": _safe_cell(row, i) for i in range(len(row))}
+        items.append(
+            JobItem(
+                id=str(uuid.uuid4()),
+                job_id=job_id,
+                row_number=row_num,
+                nota_fiscal=nota_fiscal,
+                tipo_adc=tipo_adc,
+                valor_cte=valor_cte,
+                senha_ravex=senha_ravex,
+                transporte=transporte,
+                cte_gerado=cte_gerado,
+                status=status,
+                message=msg,
+                raw_data=raw_obj,
+            )
+        )
+
+    return missing_columns, valid_count, invalid_count, row_errors, items
+
+
+def _serialize_job_run(jr: JobRun, mem_job: Optional[Job] = None) -> Dict[str, Any]:
+    total = jr.totals or 0
+    success = jr.success_count or 0
+    error = jr.error_count or 0
+    if mem_job is not None:
+        status = _canonical_status(mem_job.status)
+        phase = mem_job.current_phase
+        percent = round((mem_job.progress or 0.0) / 100.0, 4)
+        if mem_job.results:
+            success = len([r for r in mem_job.results if r.get("status") == "success"])
+            error = len([r for r in mem_job.results if r.get("status") == "error"])
+        total = mem_job.total_steps or len(mem_job.data) or total
+    else:
+        status = _canonical_status(jr.status)
+        phase = jr.current_phase or ("F5" if status == "COMPLETED" else "F1")
+        percent = round((success + error) / total, 4) if total > 0 and status in {"RUNNING", "PAUSED"} else (1.0 if status == "COMPLETED" else 0.0)
+
+    return {
+        "id": jr.id,
+        "filename": jr.filename or "planilha.xlsx",
+        "status": status,
+        "current_phase": phase,
+        "percent": percent,
+        "total_items": total,
+        "success_count": success,
+        "error_count": error,
+        "invalid_count": jr.invalid_count or 0,
+        "uf": jr.uf or "",
+        "executar_envios": bool(jr.executar_envios),
+        "session_token": jr.session_token or "",
+        "username": jr.username or "",
+        "duration_seconds": jr.duration_sec,
+        "created_at": jr.started_at.isoformat() if jr.started_at else None,
+        "ended_at": jr.ended_at.isoformat() if jr.ended_at else None,
+        "file_id": jr.file_id or "",
+        "mapping": jr.mapping_json or {},
+    }
+
+
+def _serialize_job_item(it: JobItem) -> Dict[str, Any]:
+    return {
+        "id": it.id,
+        "job_id": it.job_id,
+        "row_number": it.row_number,
+        "nota_fiscal": it.nota_fiscal or "",
+        "tipo_adc": it.tipo_adc or "",
+        "valor_cte": it.valor_cte or "",
+        "senha_ravex": it.senha_ravex or "",
+        "transporte": it.transporte or "",
+        "cte_gerado": it.cte_gerado or "",
+        "status": it.status or "Pendente",
+        "message": it.message or "",
+        "raw_error": it.raw_error or "",
+        "screenshot_artifact_id": it.screenshot_artifact_id or "",
+        "raw_data": it.raw_data or {},
+        "updated_at": it.updated_at.isoformat() if it.updated_at else None,
+    }
 
 
 @app.post("/api/files")
@@ -1230,6 +1694,8 @@ def file_preview(file_id: str) -> Dict[str, Any]:
 
 @app.post("/api/jobs")
 def create_job(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    session_token = _session_token(request)
+    _check_concurrency_limits(session_token)
     if "fileId" not in payload or "columnMapping" not in payload or "settings" not in payload:
         raise HTTPException(status_code=400, detail="Payload invalido")
     settings = payload.get("settings") or {}
@@ -1295,11 +1761,17 @@ def job_status(job_id: str) -> Dict[str, Any]:
 
 @app.post("/api/jobs/{job_id}/pause")
 def pause_job(job_id: str) -> Dict[str, Any]:
-    job = store.get_job(job_id)
+    try:
+        job = store.get_job(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Job nao encontrado")
     job.is_paused = True
-    job.status = "paused"
+    job.status = "PAUSED"
     job.add_log("WARNING", "Automacao pausada pelo usuario.")
     with SessionLocal() as db:
+        jr = db.get(JobRun, job_id)
+        if jr:
+            jr.status = "PAUSED"
         db.add(
             JobAction(
                 job_id=job_id,
@@ -1309,16 +1781,23 @@ def pause_job(job_id: str) -> Dict[str, Any]:
             )
         )
         db.commit()
-    return {"status": "paused"}
+    ws_manager.broadcast_sync(job_id, {"type": "progress", "data": {"status": "PAUSED", "current_phase": job.current_phase}})
+    return {"status": "PAUSED"}
 
 
 @app.post("/api/jobs/{job_id}/resume")
 def resume_job(job_id: str) -> Dict[str, Any]:
-    job = store.get_job(job_id)
+    try:
+        job = store.get_job(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Job nao encontrado")
     job.is_paused = False
-    job.status = "running"
+    job.status = "RUNNING"
     job.add_log("INFO", "Automacao retomada.")
     with SessionLocal() as db:
+        jr = db.get(JobRun, job_id)
+        if jr:
+            jr.status = "RUNNING"
         db.add(
             JobAction(
                 job_id=job_id,
@@ -1328,17 +1807,25 @@ def resume_job(job_id: str) -> Dict[str, Any]:
             )
         )
         db.commit()
-    return {"status": "running"}
+    ws_manager.broadcast_sync(job_id, {"type": "progress", "data": {"status": "RUNNING", "current_phase": job.current_phase}})
+    return {"status": "RUNNING"}
 
 
 @app.post("/api/jobs/{job_id}/stop")
 def stop_job(job_id: str) -> Dict[str, Any]:
-    job = store.get_job(job_id)
+    try:
+        job = store.get_job(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Job nao encontrado")
     job.stop_requested = True
     job.is_running = False
-    job.status = "stopped"
+    job.is_paused = False
+    job.status = "CANCELLED"
     job.add_log("WARNING", "Automacao interrompida pelo usuario.")
     with SessionLocal() as db:
+        jr = db.get(JobRun, job_id)
+        if jr:
+            jr.status = "CANCELLED"
         db.add(
             JobAction(
                 job_id=job_id,
@@ -1348,7 +1835,8 @@ def stop_job(job_id: str) -> Dict[str, Any]:
             )
         )
         db.commit()
-    return {"status": "stopped"}
+    ws_manager.broadcast_sync(job_id, {"type": "progress", "data": {"status": "CANCELLED", "current_phase": job.current_phase}})
+    return {"status": "CANCELLED"}
 
 
 @app.get("/api/jobs/{job_id}/logs")
@@ -1847,6 +2335,385 @@ def admin_reset_logs(request: Request, payload: Dict[str, Any]):
 
     store.jobs.clear()
     return {"status": "ok"}
+
+
+# ==============================================================================
+# Contrato Web Automation Interface v2 (REST + WebSocket + Multi-Operador)
+# ==============================================================================
+
+
+@app.get("/health/ready")
+def health_ready() -> Dict[str, str]:
+    return {"status": "ready"}
+
+
+@app.get("/api/known-errors")
+def get_known_errors() -> Dict[str, Any]:
+    return _load_known_errors()
+
+
+@app.get("/api/config")
+def get_runtime_config() -> Dict[str, Any]:
+    return _load_runtime_config()
+
+
+@app.put("/api/config")
+def update_runtime_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+    if RESET_LOGS_PASSWORD:
+        password = str(payload.get("admin_password") or "")
+        if not password or not hmac.compare_digest(password, RESET_LOGS_PASSWORD):
+            raise HTTPException(status_code=403, detail="Senha administrativa inválida para alterar configurações técnicas.")
+    return _save_runtime_config(payload)
+
+
+@app.post("/api/jobs/upload-and-validate")
+def upload_and_validate_job(
+    request: Request,
+    file: UploadFile = File(...),
+    uf: Optional[str] = Form(None),
+    mapping: Optional[str] = Form(None),
+) -> Dict[str, Any]:
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Selecione uma planilha válida (.xlsx, .xls ou .csv).")
+    ext = Path(file.filename).suffix.lower()
+    if ext not in (".xlsx", ".xls", ".csv"):
+        raise HTTPException(status_code=400, detail="Formato não suportado. Envie um arquivo .xlsx, .xls ou .csv.")
+
+    file_id = str(uuid.uuid4())
+    dest = UPLOAD_DIR / f"{file_id}{ext}"
+    with dest.open("wb") as f:
+        f.write(file.file.read())
+
+    try:
+        file_payload = store.create_file(dest, uf=uf)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Não foi possível ler a planilha: {exc}")
+
+    headers: List[str] = file_payload["headers"]
+    data: List[List[Any]] = file_payload["data"]
+    auto_mapping: Dict[str, int] = dict(file_payload["auto_mapping"] or {})
+
+    if mapping:
+        try:
+            parsed = json.loads(mapping)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if isinstance(v, int):
+                        auto_mapping[k] = v
+        except Exception:
+            pass
+
+    job_id = f"{datetime.now().strftime('%d%m%y')}-{str(uuid.uuid4())[:6]}"
+    missing_columns, valid_count, invalid_count, row_errors, items = _validate_rows_and_build_items(
+        job_id, headers, data, auto_mapping
+    )
+    detected_count = len(REQUIRED_COLUMNS) - len(missing_columns)
+    session_token = _session_token(request)
+
+    with SessionLocal() as db:
+        jr = JobRun(
+            id=job_id,
+            started_at=datetime.utcnow(),
+            status="PENDING",
+            ip=_client_ip(request),
+            user_agent=_user_agent(request),
+            totals=len(data),
+            success_count=0,
+            error_count=0,
+            invalid_count=invalid_count,
+            filename=file.filename,
+            session_token=session_token or None,
+            uf=uf or _load_runtime_config().get("default_uf", "Bahia"),
+            executar_envios=0,
+            current_phase="F1",
+            file_id=file_payload["id"],
+            mapping_json=auto_mapping,
+        )
+        db.add(jr)
+        for it in items:
+            db.add(it)
+        db.commit()
+        db.refresh(jr)
+        serialized_job = _serialize_job_run(jr)
+        serialized_items = [_serialize_job_item(it) for it in items]
+
+    return {
+        "job_id": job_id,
+        "file_id": file_payload["id"],
+        "filename": file.filename,
+        "is_valid": len(missing_columns) == 0,
+        "headers": headers,
+        "auto_mapping": auto_mapping,
+        "detected_columns_count": detected_count,
+        "total_required_columns": len(REQUIRED_COLUMNS),
+        "missing_columns": missing_columns,
+        "total_rows": len(data),
+        "valid_rows_count": valid_count,
+        "invalid_rows_count": invalid_count,
+        "row_errors": row_errors[:50],
+        "items": serialized_items,
+        "job": serialized_job,
+    }
+
+
+@app.put("/api/jobs/{job_id}/mapping")
+def update_job_mapping(job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    column_mapping = payload.get("column_mapping") or {}
+    if not isinstance(column_mapping, dict):
+        raise HTTPException(status_code=400, detail="Mapeamento inválido.")
+
+    with SessionLocal() as db:
+        jr = db.get(JobRun, job_id)
+        if not jr:
+            raise HTTPException(status_code=404, detail="Lote não encontrado.")
+        if _canonical_status(jr.status) != "PENDING":
+            raise HTTPException(status_code=409, detail="Só é possível alterar colunas antes de iniciar o lote.")
+        if not jr.file_id:
+            raise HTTPException(status_code=400, detail="Arquivo do lote não disponível para remapeamento.")
+        try:
+            file_data = store.get_file(jr.file_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Arquivo do lote expirou; faça o upload novamente.")
+
+        missing_columns, valid_count, invalid_count, row_errors, items = _validate_rows_and_build_items(
+            job_id, file_data["headers"], file_data["data"], column_mapping
+        )
+        db.query(JobItem).filter(JobItem.job_id == job_id).delete(synchronize_session=False)
+        for it in items:
+            db.add(it)
+        jr.mapping_json = column_mapping
+        jr.invalid_count = invalid_count
+        db.commit()
+        db.refresh(jr)
+
+        return {
+            "job_id": job_id,
+            "is_valid": len(missing_columns) == 0,
+            "auto_mapping": column_mapping,
+            "detected_columns_count": len(REQUIRED_COLUMNS) - len(missing_columns),
+            "total_required_columns": len(REQUIRED_COLUMNS),
+            "missing_columns": missing_columns,
+            "total_rows": len(file_data["data"]),
+            "valid_rows_count": valid_count,
+            "invalid_rows_count": invalid_count,
+            "row_errors": row_errors[:50],
+            "items": [_serialize_job_item(it) for it in items],
+            "job": _serialize_job_run(jr),
+        }
+
+
+@app.post("/api/jobs/{job_id}/start")
+def start_validated_job(job_id: str, request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    session_token = _session_token(request)
+    _check_concurrency_limits(session_token)
+
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "").strip()
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="Informe usuário e senha do BSoft antes de iniciar.")
+
+    runtime_cfg = _load_runtime_config()
+    uf = str(payload.get("uf") or runtime_cfg.get("default_uf") or "Bahia").strip()
+    execute_envios = bool(payload.get("execute_envios", False))
+
+    with SessionLocal() as db:
+        jr = db.get(JobRun, job_id)
+        if not jr:
+            raise HTTPException(status_code=404, detail="Lote não encontrado.")
+        if _canonical_status(jr.status) in {"RUNNING", "PAUSED"}:
+            raise HTTPException(status_code=409, detail="Este lote já está em execução.")
+        if not jr.file_id:
+            raise HTTPException(status_code=400, detail="Arquivo do lote não encontrado.")
+
+        try:
+            file_data = store.get_file(jr.file_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Arquivo do lote não está mais em memória; reenvie a planilha.")
+
+        column_mapping = payload.get("column_mapping") or jr.mapping_json or file_data.get("auto_mapping") or {}
+        cte_output_idx = column_mapping.get("cte_output")
+        if not isinstance(cte_output_idx, int) or cte_output_idx < 0 or cte_output_idx >= len(file_data["headers"]):
+            raise HTTPException(status_code=400, detail="Mapeie a coluna 'Saída CT-e' antes de iniciar.")
+
+        db_items = (
+            db.query(JobItem)
+            .filter(JobItem.job_id == job_id)
+            .order_by(JobItem.row_number.asc())
+            .all()
+        )
+        item_ids_by_row = {it.row_number - 1: it.id for it in db_items}
+
+        settings = {
+            "username": username,
+            "password": password,
+            "uf": uf,
+            "step_delay": int(payload.get("step_delay") or runtime_cfg["step_delay"]),
+            "page_timeout": int(payload.get("page_timeout") or runtime_cfg["page_timeout"]),
+            "network_delay": int(payload.get("network_delay") or runtime_cfg["network_delay"]),
+            "interaction_delay": int(payload.get("interaction_delay") or runtime_cfg["interaction_delay"]),
+            "typing_delay": int(payload.get("typing_delay") or runtime_cfg["typing_delay"]),
+        }
+        settings_snapshot = {**{k: v for k, v in settings.items() if k != "password"}, "password": "***"}
+
+        job = Job(id=job_id)
+        job.file_id = jr.file_id
+        job.file_path = file_data["path"]
+        job.file_source_path = file_data.get("source_path", "")
+        job.treated_file_path = file_data.get("treated_path", "")
+        job.headers = file_data["headers"]
+        job.data = file_data["data"]
+        job.column_mapping = dict(column_mapping)
+        job.execute_envios = execute_envios
+        job.settings = settings
+        job.settings_snapshot = settings_snapshot
+        job.client_ip = _client_ip(request)
+        job.user_agent = _user_agent(request)
+        job.session_token = session_token or (jr.session_token or "")
+        job.uf = uf
+        job.filename = jr.filename or Path(job.file_path).name
+        job.invalid_count = jr.invalid_count or 0
+        job.item_ids_by_row = item_ids_by_row
+        job.status = "RUNNING"
+        store.jobs[job_id] = job
+
+        jr.status = "RUNNING"
+        jr.uf = uf
+        jr.executar_envios = 1 if execute_envios else 0
+        jr.username = username
+        if session_token:
+            jr.session_token = session_token
+        db.commit()
+
+    runner = JobRunner(job)
+    thread = threading.Thread(target=runner.run, daemon=True)
+    thread.start()
+    return {"job_id": job_id, "status": "RUNNING"}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job_v2(job_id: str) -> Dict[str, Any]:
+    return stop_job(job_id)
+
+
+@app.get("/api/jobs")
+def list_jobs_v2(limit: int = 100, offset: int = 0) -> Dict[str, Any]:
+    with SessionLocal() as db:
+        rows = (
+            db.query(JobRun)
+            .order_by(JobRun.started_at.desc())
+            .offset(offset)
+            .limit(min(limit, 200))
+            .all()
+        )
+        jobs_list = [_serialize_job_run(jr, store.jobs.get(jr.id)) for jr in rows]
+    return {"jobs": jobs_list}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job_detail_v2(job_id: str) -> Dict[str, Any]:
+    with SessionLocal() as db:
+        jr = db.get(JobRun, job_id)
+        if not jr:
+            raise HTTPException(status_code=404, detail="Lote não encontrado.")
+        items = (
+            db.query(JobItem)
+            .filter(JobItem.job_id == job_id)
+            .order_by(JobItem.row_number.asc())
+            .all()
+        )
+        artifacts = (
+            db.query(JobArtifact)
+            .filter(JobArtifact.job_id == job_id)
+            .order_by(JobArtifact.created_at.desc())
+            .all()
+        )
+        serialized_job = _serialize_job_run(jr, store.jobs.get(job_id))
+        serialized_items = [_serialize_job_item(it) for it in items]
+        serialized_artifacts = [
+            {
+                "id": art.id,
+                "type": art.type,
+                "filename": Path(art.file_path).name if art.file_path else "arquivo",
+                "created_at": art.created_at.isoformat() if art.created_at else None,
+            }
+            for art in artifacts
+        ]
+
+    mem_job = store.jobs.get(job_id)
+    logs_list = (
+        [
+            {
+                "timestamp": l.timestamp,
+                "level": l.level,
+                "phase": mem_job.current_phase,
+                "message": l.message,
+            }
+            for l in mem_job.logs
+        ]
+        if mem_job
+        else []
+    )
+
+    return {
+        "job": serialized_job,
+        "items": serialized_items,
+        "logs": logs_list,
+        "artifacts": serialized_artifacts,
+    }
+
+
+@app.get("/api/jobs/{job_id}/artifacts")
+def get_job_artifacts_v2(job_id: str) -> Dict[str, Any]:
+    with SessionLocal() as db:
+        jr = db.get(JobRun, job_id)
+        if not jr:
+            raise HTTPException(status_code=404, detail="Lote não encontrado.")
+        artifacts = (
+            db.query(JobArtifact)
+            .filter(JobArtifact.job_id == job_id)
+            .order_by(JobArtifact.created_at.desc())
+            .all()
+        )
+        return {
+            "artifacts": [
+                {
+                    "id": art.id,
+                    "type": art.type,
+                    "filename": Path(art.file_path).name if art.file_path else "arquivo",
+                    "created_at": art.created_at.isoformat() if art.created_at else None,
+                }
+                for art in artifacts
+            ]
+        }
+
+
+@app.get("/api/jobs/{job_id}/download/{artifact_id}")
+def download_job_artifact_v2(job_id: str, artifact_id: str) -> FileResponse:
+    with SessionLocal() as db:
+        art = db.get(JobArtifact, artifact_id)
+        if not art or art.job_id != job_id:
+            raise HTTPException(status_code=404, detail="Artefato não encontrado para este lote.")
+        disk_path = _resolve_artifact_disk_path(art.file_path, job_id)
+        if not disk_path:
+            raise HTTPException(status_code=404, detail="Arquivo não encontrado no disco.")
+        return FileResponse(
+            path=str(disk_path),
+            filename=disk_path.name,
+            media_type="application/octet-stream",
+        )
+
+
+@app.websocket("/ws/jobs/{job_id}")
+async def job_websocket(websocket: WebSocket, job_id: str) -> None:
+    await ws_manager.connect(job_id, websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(job_id, websocket)
+    except Exception:
+        ws_manager.disconnect(job_id, websocket)
+
 
 # O fallback final: monta toda a pasta dist na raiz para servir assets do frontend (JS, CSS, Imagens, etc.)
 # Sem isso, frameworks como Vite/React não conseguem carregar seus arquivos auxiliares e causam tela branca.

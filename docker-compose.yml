@@ -19,6 +19,7 @@ services:
       - TZ=America/Sao_Paulo
       - PLAYWRIGHT_HEADLESS=true
       - SAVE_CTE_TO_SPREADSHEET=true
+      - MAX_CONCURRENT_JOBS=${MAX_CONCURRENT_JOBS:-4}
       - DATABASE_URL=${DATABASE_URL}
       - ADMIN_USER=${ADMIN_USER}
       - ADMIN_PASS=${ADMIN_PASS}

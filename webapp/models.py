@@ -37,12 +37,43 @@ class JobRun(Base):
     error_count = Column(Integer, default=0)
     duration_sec = Column(Float, nullable=True)
     settings_snapshot = Column(JSON, nullable=True)
+    filename = Column(String, nullable=True)
+    session_token = Column(String, index=True, nullable=True)
+    uf = Column(String, nullable=True)
+    executar_envios = Column(Integer, default=0)
+    current_phase = Column(String, default="F1")
+    invalid_count = Column(Integer, default=0)
+    file_id = Column(String, nullable=True)
+    mapping_json = Column(JSON, nullable=True)
 
     actions = relationship("JobAction", back_populates="job", cascade="all, delete-orphan")
     steps = relationship("JobStep", back_populates="job", cascade="all, delete-orphan")
     errors = relationship("JobError", back_populates="job", cascade="all, delete-orphan")
     artifacts = relationship("JobArtifact", back_populates="job", cascade="all, delete-orphan")
     browser_logs = relationship("BrowserLog", back_populates="job", cascade="all, delete-orphan")
+    items = relationship("JobItem", back_populates="job", cascade="all, delete-orphan")
+
+
+class JobItem(Base):
+    __tablename__ = "job_items"
+
+    id = Column(String, primary_key=True, default=_uuid)
+    job_id = Column(String, ForeignKey("job_runs.id"), index=True, nullable=False)
+    row_number = Column(Integer, nullable=False)
+    nota_fiscal = Column(String, nullable=True)
+    tipo_adc = Column(String, nullable=True)
+    valor_cte = Column(String, nullable=True)
+    senha_ravex = Column(String, nullable=True)
+    transporte = Column(String, nullable=True)
+    cte_gerado = Column(String, nullable=True)
+    status = Column(String, default="Pendente")
+    message = Column(Text, nullable=True)
+    raw_error = Column(Text, nullable=True)
+    screenshot_artifact_id = Column(String, nullable=True)
+    raw_data = Column(JSON, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+    job = relationship("JobRun", back_populates="items")
 
 
 class JobAction(Base):

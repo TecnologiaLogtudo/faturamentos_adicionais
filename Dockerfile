@@ -1,4 +1,16 @@
-# ---------- BUILDER ----------
+# ---------- FRONTEND BUILDER ----------
+FROM node:20-alpine AS frontend-builder
+
+WORKDIR /web
+
+COPY web/package*.json ./
+RUN npm ci
+
+COPY web ./
+RUN npm run build
+
+
+# ---------- PYTHON BUILDER ----------
 FROM python:3.11-slim AS builder
 
 WORKDIR /app
@@ -31,9 +43,9 @@ RUN playwright install --with-deps chromium && \
 COPY config ./config
 COPY core ./core
 COPY webapp ./webapp
+COPY --from=frontend-builder /web/dist /app/dist
 
-RUN mkdir -p /app/dist /app/webapp/uploads /app/webapp/exports && \
-    cp -a /app/webapp/static/. /app/dist/
+RUN mkdir -p /app/webapp/uploads /app/webapp/exports
 
 RUN useradd -m appuser && chown -R appuser:appuser /app /opt/venv /ms-playwright
 

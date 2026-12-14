@@ -63,3 +63,6 @@ Thumbs.db
 
 # Personalizado
 Desnecessario/
+webapp.db
+webapp/uploads/
+webapp/exports/
